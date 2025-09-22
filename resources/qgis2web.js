@@ -9,11 +9,46 @@ var map = new ol.Map({
 });
 
 //initial view - epsg:3857 coordinates if not "Match project CRS"
-map.getView().fit([12380303.848863, -872308.820723, 12426751.219873, -848550.976236], map.getSize());
+map.getView().fit([12386350.343420, -865422.539310, 12398850.227233, -855305.902082], map.getSize());
 
 ////small screen definition
     var hasTouchScreen = map.getViewport().classList.contains('ol-touch');
     var isSmallScreen = window.innerWidth < 650;
+
+// ==== Mobile tuning ====
+var HIT = hasTouchScreen ? 14 : 4;
+
+// Di HP jangan pakai hover highlight, biar tap lebih responsif
+if (hasTouchScreen) {
+  doHover = false;
+  doHighlight = false;
+}
+
+/* ==== Drop-in: Perbesar hitTolerance secara global ====
+   Tidak mengubah handler yang ada—cukup membungkus forEachFeatureAtPixel.
+   Aman untuk OL lama: kalau options nggak didukung, dia otomatis fallback. */
+(function widenHitTolerance(m, H) {
+  if (!m || typeof m.forEachFeatureAtPixel !== 'function') return;
+
+  // simpan fungsi asli
+  var _orig = m.forEachFeatureAtPixel.bind(m);
+
+  // ganti dengan wrapper
+  m.forEachFeatureAtPixel = function (pixel, callback, options) {
+    // pastikan options ada dan sisipkan hitTolerance
+    options = options || {};
+    if (typeof options.hitTolerance === 'undefined') {
+      options.hitTolerance = H;
+    }
+    try {
+      // coba panggil dengan options (OL modern)
+      return _orig(pixel, callback, options);
+    } catch (e) {
+      // fallback: panggil tanpa options (kalau OL sangat lama)
+      return _orig(pixel, callback);
+    }
+  };
+})(map, HIT);
 
 ////controls container
 
@@ -102,11 +137,11 @@ var featureOverlay = new ol.layer.Vector({
     }),
     style: [new ol.style.Style({
         stroke: new ol.style.Stroke({
-            color: '#f00',
+            color: 'rgba(255, 213, 0, 1)',
             width: 1
         }),
         fill: new ol.style.Fill({
-            color: 'rgba(255,0,0,0.1)'
+            color: 'rgba(255, 196, 0, 0.1)'
         }),
     })],
     updateWhileAnimating: true, // optional, for instant visual feedback
@@ -201,7 +236,6 @@ function onPointerMove(evt) {
                         popupText += '</table></li>';    
                     }
                 }
-                
             } else {
                 currentFeatureKeys = currentFeature.getKeys();
                 if (doPopup) {
@@ -213,13 +247,13 @@ function onPointerMove(evt) {
             }
         }
     });
-    if (popupText == '<ul>') {
+        if (popupText == '<ul>') {
         popupText = '';
     } else {
         popupText += '</ul>';
     }
     
-		if (doHighlight) {
+	if (doHighlight) {
         if (currentFeature !== highlight) {
             if (highlight) {
                 featureOverlay.getSource().removeFeature(highlight);
@@ -305,6 +339,18 @@ function onPointerMove(evt) {
             highlight = currentFeature;
         }
     }
+    
+    if (doHover) {
+        if (popupText) {
+			content.innerHTML = popupText;
+            container.style.display = 'block';
+            overlayPopup.setPosition(coord);
+        } else {
+            container.style.display = 'none';
+            closer.blur();
+        }
+    }
+};
 
 map.on('pointermove', onPointerMove);
 
@@ -456,6 +502,120 @@ function onSingleClickWMS(evt) {
 
 map.on('singleclick', onSingleClickFeatures);
 map.on('singleclick', onSingleClickWMS);
+
+// ==== Tap-friendly Select (kompatibel, tidak bikin legend hilang) ====
+// Jangan set "condition" (biar default singleClick) -> aman lintas versi
+var tapSelect = new ol.interaction.Select({
+  hitTolerance: hasTouchScreen ? 16 : 4,
+  // Filter layer aman: cek source vector saja (tanpa VectorImage)
+  layers: function (l) {
+    if (!l) return false;
+    if (l.get && l.get('interactive') === false) return false;
+    var src = l.getSource && l.getSource();
+    return !!(src && src instanceof ol.source.Vector);
+  },
+  style: null
+});
+map.addInteraction(tapSelect);
+
+// WMS jangan jalan kalau sudah kena vector
+window.__lastVectorHit = false;
+
+tapSelect.on('select', function (e) {
+  window.__lastVectorHit = false;
+
+  if (!e.selected.length) { // kosong -> tutup popup
+    container.style.display = 'none';
+    return;
+  }
+
+  var coord = e.mapBrowserEvent.coordinate;
+  var pixel = map.getEventPixel(e.mapBrowserEvent.originalEvent);
+
+  var popupText = '<ul>';
+  var found = false;
+
+  // Ambil (feature, layer) via forEachFeatureAtPixel — pakai options kalau ada, fallback kalau tidak
+  function renderAtPixel() {
+    return map.forEachFeatureAtPixel(pixel, function (feature, layer) {
+      if (!(layer && feature instanceof ol.Feature)) return;
+      if (layer.get('interactive') === false) return;
+
+      var clustered = feature.get('features'); // cluster?
+      if (Array.isArray(clustered) && clustered.length) {
+        for (var i = 0; i < clustered.length; i++) {
+          var f = clustered[i];
+          var keys = f.getKeys();
+          popupText += '<li><table>';
+          popupText += '<a><b>' + (layer.get('popuplayertitle') || layer.get('title') || 'Info') + '</b></a>';
+          popupText += createPopupField(f, keys, layer);
+          popupText += '</table></li>';
+        }
+        try {
+          featureOverlay.getSource().clear();
+          featureOverlay.getSource().addFeature(clustered[0]);
+        } catch (_) {}
+      } else {
+        var keys2 = feature.getKeys();
+        popupText += '<li><table>';
+        popupText += '<a><b>' + (layer.get('popuplayertitle') || layer.get('title') || 'Info') + '</b></a>';
+        popupText += createPopupField(feature, keys2, layer);
+        popupText += '</table></li>';
+        try {
+          featureOverlay.getSource().clear();
+          featureOverlay.getSource().addFeature(feature);
+        } catch (_) {}
+      }
+
+      found = true;
+      return true; // cukup satu layer
+    }, {
+      hitTolerance: hasTouchScreen ? 16 : 4,
+      layerFilter: function (l) { return !l || l.get('interactive') !== false; }
+    });
+  }
+
+  // panggil dengan try/catch utk OL lama yang belum dukung options
+  try { renderAtPixel(); } catch (e2) {
+    map.forEachFeatureAtPixel(pixel, function (feature, layer) {
+      if (!(layer && feature instanceof ol.Feature)) return;
+      if (layer.get('interactive') === false) return;
+
+      var clustered = feature.get('features');
+      if (Array.isArray(clustered) && clustered.length) {
+        for (var i = 0; i < clustered.length; i++) {
+          var f = clustered[i];
+          var keys = f.getKeys();
+          popupText += '<li><table>';
+          popupText += '<a><b>' + (layer.get('popuplayertitle') || layer.get('title') || 'Info') + '</b></a>';
+          popupText += createPopupField(f, keys, layer);
+          popupText += '</table></li>';
+        }
+        try { featureOverlay.getSource().clear(); featureOverlay.getSource().addFeature(clustered[0]); } catch(_) {}
+      } else {
+        var keys2 = feature.getKeys();
+        popupText += '<li><table>';
+        popupText += '<a><b>' + (layer.get('popuplayertitle') || layer.get('title') || 'Info') + '</b></a>';
+        popupText += createPopupField(feature, keys2, layer);
+        popupText += '</table></li>';
+        try { featureOverlay.getSource().clear(); featureOverlay.getSource().addFeature(feature); } catch(_) {}
+      }
+      found = true;
+      return true;
+    });
+  }
+
+  if (found) {
+    popupText += '</ul>';
+    content.innerHTML = popupText;
+    container.style.display = 'block';
+    overlayPopup.setPosition(coord);
+    window.__lastVectorHit = true;
+  } else {
+    container.style.display = 'none';
+  }
+});
+
 
 //get container
 var topLeftContainerDiv = document.getElementById('top-left-container')
@@ -872,17 +1032,18 @@ let measuring = false;
   * @param {ol.geom.Polygon} polygon The polygon.
   * @return {string} Formatted area.
   */
-  var formatArea = function (polygon) {
-    var area = polygon.getArea();
-    var output;
-    if (area > 1000000) {
-    output =
-      Math.round((area / 1000000) * 1000) / 1000 + " " + "km<sup>2</sup>";
-    } else {
-    output = Math.round(area * 100) / 100 + " " + "m<sup>2</sup>";
-    }
-    return output;
-  };
+	var formatArea = function (polygon) {
+		var sourceProj = map.getView().getProjection();
+		var geom = polygon.clone().transform(sourceProj, 'EPSG:3857');
+		var area = Math.abs(ol.sphere.getArea(geom));
+		var output;
+		if (area > 1000000) {
+			output = Math.round((area / 1000000) * 1000) / 1000 + ' ' + 'km<sup>2</sup>';
+		} else {
+			output = Math.round(area * 100) / 100 + ' ' + 'm<sup>2</sup>';
+		}
+		return output.replace('.', ',');
+	};
 
   addInteraction();
 
@@ -1062,18 +1223,6 @@ let measuring = false;
 
 //layer search
 
-var searchLayer = new SearchLayer({
-    layer: lyr_OSMROADMAGETAN_4,
-    colName: 'code',
-    zoom: 10,
-    collapsed: true,
-    map: map,
-    maxResults: 10,
-});
-map.addControl(searchLayer);
-document.getElementsByClassName('search-layer')[0].getElementsByTagName('button')[0].className += ' fa fa-binoculars';
-document.getElementsByClassName('search-layer-input-search')[0].placeholder = 'Search feature ...';
-    
 
 //scalebar
 
@@ -1167,4 +1316,35 @@ document.addEventListener('DOMContentLoaded', function() {
     var attributionControl = document.getElementsByClassName('bottom-attribution')[0];
     if (attributionControl) {
         bottomRightContainerDiv.appendChild(attributionControl);
-    }}
+    }
+
+     /* === MATIKAN LAYER DATA SEBELUM DIKLIK DI LEGENDA (kecuali basemap) === */
+(function turnOffLayersForMobile() {
+  // deteksi & matikan semua layer non-basemap di layersList
+  function offIfNotBase(layer) {
+    if (layer instanceof ol.layer.Group) {
+      layer.getLayers().forEach(offIfNotBase);
+      return;
+    }
+    // biarkan layer yang memang disembunyikan dari legend
+    if (layer.get && layer.get('displayInLayerSwitcher') === false) return;
+
+    var title  = (layer.get && layer.get('title')) || '';
+    var isBase =
+      (layer.get && layer.get('type') === 'base') ||                            // QGIS2Web base
+      /(^|\b)(base|basemap|bing|google|carto|stamen)\b/i.test(title) ||     // judul umum basemap
+      (layer.getSource && (
+        layer.getSource() instanceof ol.source.OSM ||
+        layer.getSource() instanceof ol.source.BingMaps ||
+        layer.getSource() instanceof ol.source.XYZ
+      ));
+
+    if (!isBase && layer.setVisible) {
+      layer.setVisible(false);  // mati dulu—user nyalakan via LayerSwitcher
+    }
+  }
+
+  if (Array.isArray(layersList)) {
+    layersList.forEach(offIfNotBase);
+  }
+})();
